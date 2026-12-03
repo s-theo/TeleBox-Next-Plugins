@@ -9,5 +9,5 @@
     "@biomejs/biome": "2.6.9",
     "@types/node": "^26.6.11"
   },
-  "packageManager": "pnpm@12.25.1"
+  "packageManager": "pnpm@12.26.0"
 }
