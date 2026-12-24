@@ -6,7 +6,7 @@
     "format:check": "biome check ."
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
+    "@biomejs/biome": "2.6.12",
     "@types/node": "^26.6.12"
   },
   "packageManager": "pnpm@12.30.1"
