@@ -63,6 +63,7 @@ const getHelpText = (): string => `📌 <b>贴纸收藏插件</b>
 
 <b>🔧 使用：</b>
 • <code>${command}</code> - 回复贴纸/图片，保存到<b>固定贴纸包</b>
+• <code>${command} all</code> - 回复相册中任意一张，将整组图片按顺序保存到<b>固定贴纸包</b>，保留原图
 • <code>${command} start</code> - 开始批量收集（需回复第一张贴纸/图片）
 • <code>${command} start fixed</code> - 使用固定贴纸包开始批量收集
 • <code>${command} start &lt;ID&gt;</code> - 添加到指定贴纸包并开始批量收集
@@ -79,16 +80,32 @@ const getHelpText = (): string => `📌 <b>贴纸收藏插件</b>
 
 const isValidStickerSetName = (value: string): boolean => /^[a-zA-Z0-9_]{3,64}$/.test(value)
 
-const isSupportedMedia = (message: StickerSourceMessage): boolean => {
-  const media = message.media
-  if (!media) return false
-  if (media.type === 'photo' || media.type === 'sticker') return true
-  if (media.type === 'video') return media.isLegacyGif
-  if (media.type !== 'document') return false
+const isImageMedia = (media: StickerSourceMessage['media']): boolean => {
+  if (media?.type === 'photo') return true
+  if (media?.type !== 'document') return false
 
   const mimeType = media.mimeType || ''
   const fileName = media.fileName || ''
   return mimeType.startsWith('image/') || /\.(?:jpe?g|png|webp|gif|bmp|tiff?|avif|heic|heif)$/i.test(fileName)
+}
+
+const isSupportedMedia = (message: StickerSourceMessage): boolean => {
+  const media = message.media
+  return isImageMedia(media) || media?.type === 'sticker' || (media?.type === 'video' && media.isLegacyGif)
+}
+
+const getAlbumImages = async (client: TelegramClient, replied: Message): Promise<Message[]> => {
+  const groupId = replied.groupedId?.toString()
+  if (!groupId) return []
+
+  // AIX can send either a photo album or a group of original image files.
+  const group = await client.getMessageGroup({ message: replied })
+  const images = new Map<number, Message>()
+  for (const item of [replied, ...group]) {
+    if (item.groupedId?.toString() !== groupId || item.chat.id !== replied.chat.id) continue
+    if (isImageMedia(item.media)) images.set(item.id, item)
+  }
+  return [...images.values()].sort((a, b) => a.id - b.id)
 }
 
 class SaveStickerPlugin extends Plugin {
@@ -99,6 +116,7 @@ class SaveStickerPlugin extends Plugin {
   private abortSignal?: AbortSignal
   private lifecycle?: PluginRuntimeContext['lifecycle']
   private generation = 0
+  private collectingAlbum = false
   private readonly batchSessions = new Map<string, BatchSession>()
   private readonly startingSessions = new Map<string, symbol>()
   private readonly processingQueues = new Map<string, Promise<void>>()
@@ -154,6 +172,7 @@ class SaveStickerPlugin extends Plugin {
   cleanup(): void {
     for (const session of this.batchSessions.values()) session.active = false
     this.generation += 1
+    this.collectingAlbum = false
     this.abortSignal = undefined
     this.lifecycle = undefined
     this.batchSessions.clear()
@@ -288,15 +307,14 @@ class SaveStickerPlugin extends Plugin {
   private async saveToStickerSet(client: TelegramClient, shortName: string, source: StickerSourceMessage, createIfMissing: boolean, isCurrent: () => boolean): Promise<'created' | 'added'> {
     const file = await this.prepareStickerFile(client, source, isCurrent)
     this.assertOperationCurrent(isCurrent)
-    const exists = await this.stickerSetExists(client, shortName)
+    const shouldCreate = createIfMissing && !(await this.stickerSetExists(client, shortName))
     this.assertOperationCurrent(isCurrent)
 
-    if (exists) {
+    if (!shouldCreate) {
       await client.addStickerToSet(shortName, { file, emojis: STICKER_EMOJI })
       this.assertOperationCurrent(isCurrent)
       return 'added'
     }
-    if (!createIfMissing) throw new Error('STICKERSET_INVALID')
 
     await client.createStickerSet({
       owner: 'self',
@@ -463,6 +481,75 @@ class SaveStickerPlugin extends Plugin {
     await msg.edit({ text: html(`✅ 已${result === 'created' ? '创建贴纸包并保存' : '保存到固定贴纸包'}\n\n📦 <code>${htmlEscape(shortName)}</code>\n🔗 t.me/addstickers/${htmlEscape(shortName)}`) })
   }
 
+  private async handleSaveAlbum(msg: MessageContext): Promise<void> {
+    if (this.collectingAlbum) {
+      await msg.edit({ text: '⏳ 正在收集相册，请等本次收集结束' })
+      return
+    }
+
+    const generation = this.generation
+    const signal = this.abortSignal
+    const isCurrent = () => this.isRuntimeCurrent(generation, signal)
+    this.collectingAlbum = true
+    try {
+      const replied = await safeGetReplyMessage(msg)
+      if (!isCurrent()) return
+      if (!replied?.groupedId) {
+        await msg.edit({ text: `请回复相册中的任意一张图片并发送 ${command} all。保存单张图片或贴纸请用 ${command}。` })
+        return
+      }
+
+      const client = await getGlobalClient()
+      if (!isCurrent()) return
+      const images = await getAlbumImages(client, replied)
+      if (!isCurrent()) return
+      if (!images.length) {
+        await msg.edit({ text: '❌ 相册中没有可收集的图片' })
+        return
+      }
+
+      await this.saveAlbumImages(msg, client, images, isCurrent)
+    } finally {
+      if (this.generation === generation) this.collectingAlbum = false
+    }
+  }
+
+  private async saveAlbumImages(msg: MessageContext, client: TelegramClient, images: Message[], isCurrent: () => boolean): Promise<void> {
+    const shortName = this.ensureStickerSetName()
+    let saved = 0
+    let lastProgress = 0
+    let failure = ''
+    const failed: number[] = []
+    for (const [index, image] of images.entries()) {
+      if (!isCurrent()) return
+      if (Date.now() - lastProgress >= 1500) {
+        await msg.edit({ text: `⏳ 正在收集相册图片 ${index + 1}/${images.length}` }).catch(() => undefined)
+        if (!isCurrent()) return
+        lastProgress = Date.now()
+      }
+      try {
+        await this.saveToStickerSet(client, shortName, image, saved === 0, isCurrent)
+        saved++
+      } catch (error: unknown) {
+        if (error instanceof StalePluginOperationError || !isCurrent()) return
+        failure = getErrorMessage(error)
+        if (/STICKERS_TOO_MUCH|STICKERSET_FULL/.test(failure)) {
+          failure = '固定贴纸包已满'
+          break
+        }
+        if (/FLOOD_WAIT|STICKERSET_INVALID|STICKERSET_OWNER/i.test(failure)) break
+        failed.push(index + 1)
+      }
+    }
+
+    if (!isCurrent()) return
+    const summary = [`${saved === images.length ? '✅' : '⚠️'} 已将 ${saved}/${images.length} 张图片保存到固定贴纸包，原图已保留`]
+    if (failed.length) summary.push(`失败的图片序号：${failed.join('、')}`)
+    if (failure) summary.push(htmlEscape(failure.slice(0, 200)))
+    if (saved) summary.push(`🔗 t.me/addstickers/${htmlEscape(shortName)}`)
+    await msg.edit({ text: html(summary.join('\n')) })
+  }
+
   private async processBatchMessage(msg: MessageContext, session: BatchSession): Promise<void> {
     const sessionId = this.getSessionId(msg)
     if (!this.isCurrentSession(sessionId, session)) return
@@ -532,6 +619,8 @@ class SaveStickerPlugin extends Plugin {
         await this.handleStart(msg, args.slice(1))
       } else if (subcommand === 'stop') {
         await this.handleStop(msg)
+      } else if (subcommand === 'all') {
+        await this.handleSaveAlbum(msg)
       } else {
         await this.handleSave(msg)
       }
